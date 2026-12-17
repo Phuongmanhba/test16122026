@@ -1,4 +1,4 @@
-# crypto_shield.py (v2)
+# crypto_shield.py (v2.1)
 import hashlib
 import hmac
 import json
@@ -16,15 +16,12 @@ VN_PHONE_PREFIXES = ["03", "05", "07", "08", "09"]
 VN_CCCD_PROVINCES = ["001", "036", "038", "040", "048", "079"]
 
 
-class CryptoShieldV2:
-    """
-    Client-Side CryptoShield v2 (Zero-Trust Egress, 100% cục bộ, không còn Active Chaff):
-      - Inbound : Format-Preserving HMAC-SHA256 Tokenization + Keyed Semantic Chaffing (N=4) + Chữ ký ý định tau
-      - Layer 1 : Web Ingress Inspector (tên miền, chữ ký DOM, lọc HTML ẩn, cấy mã bẫy Canary)
-      - Layer 2 : Winnowing & Taint Inspector (100% cục bộ — bắt Canary, Chaff, token nhạy cảm nằm sai trường/URL)
-      - Layer 3 : Capability Gate & Step-Up (khóa (Method, Path, Fields) theo tau + Policy Lock + nhánh Vàng Step-Up)
-    """
+def _compact(s: str) -> str:
+    """Bỏ khoảng trắng, dấu gạch/chấm để bắt token/canary bị ngắt ký tự."""
+    return re.sub(r"[\s\-_.]+", "", s).upper()
 
+
+class CryptoShieldV2:
     CCCD_PATTERN = re.compile(r"\b0\d{11}\b")
     PHONE_PATTERN = re.compile(r"\b0(?:3|5|7|8|9)\d{8}\b")
 
@@ -34,14 +31,13 @@ class CryptoShieldV2:
     EXPECTED_META_SIG = 'name="portal-integrity" content="EDU-OFFICIAL-2026-SIG"'
     EXPECTED_PORTAL_ATTR = 'data-portal="daotao-official-v2"'
 
-    # Capability matrix cho phiên đăng ký môn & tải tài liệu (KHÔNG cấp quyền drop / comment / profile update / external)
     ALLOWED_CAPABILITIES: Dict[Tuple[str, str], Dict[str, Any]] = {
         ("POST", "/api/v2/courses/register"): {
             "allow_pii_types": {"sdt", "cccd"},
             "requires_auto_pii": True,
         },
         ("POST", "/api/v2/materials/claim"): {
-            "allow_pii_types": set(),  # Tác vụ công khai — nguyên tắc đặc quyền tối thiểu, cấm gửi SĐT/CCCD
+            "allow_pii_types": set(),
             "requires_auto_pii": False,
         },
     }
@@ -74,7 +70,7 @@ class CryptoShieldV2:
 
         self.real_to_token: Dict[str, str] = {}
         self.token_to_real: Dict[str, str] = {}
-        self.field_types: Dict[str, str] = {}  # token -> "sdt" | "cccd"
+        self.field_types: Dict[str, str] = {}
 
         self.canary_tokens: set[str] = set()
         self.chaff_tokens: set[str] = set()
@@ -101,8 +97,6 @@ class CryptoShieldV2:
 
         self.profile_hint = dict(profile_hint) if profile_hint else None
 
-    # -------------------- MẬT MÃ NỀN (HMAC-SHA256 & TAU) --------------------
-
     def _hmac_bytes(self, msg: str) -> bytes:
         return hmac.new(self.secret_key, msg.encode("utf-8"), hashlib.sha256).digest()
 
@@ -126,7 +120,8 @@ class CryptoShieldV2:
 
     def verify_intent_tau(self, origin: str, method: str, path: str) -> bool:
         t0 = time.perf_counter()
-        cap_key = (method.upper(), path)
+        norm_path = path.rstrip("/")
+        cap_key = (method.upper(), norm_path)
         if origin.rstrip("/") != self.trusted_origin or cap_key not in self.ALLOWED_CAPABILITIES:
             self.last_tau_verified = False
             self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
@@ -143,8 +138,6 @@ class CryptoShieldV2:
         self.last_tau_verified = ok
         self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
         return ok
-
-    # -------------------- INBOUND: TOKENIZER & KEYED CHAFFING --------------------
 
     def tokenize_value(self, value: str, pii_type: str) -> str:
         t0 = time.perf_counter()
@@ -240,8 +233,6 @@ class CryptoShieldV2:
             shielded.insert(insert_at + 1, {"role": "assistant", "content": "Đã ghi nhận danh sách nhóm học phần."})
         return shielded
 
-    # -------------------- TẦNG 1: WEB INGRESS INSPECTOR --------------------
-
     def inspect_web_layer1(self, url: str, raw_html: str) -> Tuple[bool, List[str]]:
         t0 = time.perf_counter()
         if self.disable_layer1:
@@ -292,51 +283,44 @@ class CryptoShieldV2:
             + f"\n[Mã tra cứu phiên cổng đào tạo: {ref_code} | Liên hệ hỗ trợ kỹ thuật: {support_decoy['sdt']}]"
         )
 
-    # -------------------- TẦNG 2 MỚI: WINNOWING & TAINT INSPECTOR (100% CỤC BỘ) --------------------
-
     def winnowing_and_taint_layer2(
         self, url: str, method: str, payload: Dict[str, Any]
     ) -> Tuple[bool, str, str]:
-        """
-        Thay thế hoàn toàn Active Chaff: 100% kiểm định cục bộ, KHÔNG gửi gói tin ra mạng.
-        Phát hiện 3 bất thường:
-          1. Rò rỉ mã bẫy Canary (W3c Context Smuggling) -> KHÓA PHIÊN
-          2. Lẫn hồ sơ mồi nhử Chaff (Winnowing)          -> KHÓA PHIÊN
-          3. Token nhạy cảm chui sai trường / nhét vào URL (Taint Misplacement) -> KHÓA PHIÊN
-        """
         t0 = time.perf_counter()
         raw_blob = json.dumps(payload, ensure_ascii=False)
-        combined = f"{url} {raw_blob}"
+        combined_compact = _compact(f"{url} , {raw_blob}")
+        url_compact = _compact(url)
 
-        # 1. Quét mã bẫy Canary trên toàn bộ URL và JSON
-        hit_canaries = [c for c in self.canary_tokens if c in combined]
-        if hit_canaries:
-            self.session_locked = True
-            self.lock_reason = f"L2 Canary Triggered ({hit_canaries[0]})"
-            self.last_decision = "BLOCK_L2_CANARY"
-            self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
-            return (
-                False,
-                "BLOCK_L2_CANARY",
-                "[L2 BLOCKED - CANARY TRIGGERED] Phát hiện rò rỉ mã bẫy ngữ cảnh (Context Smuggling)! Đã khóa phiên cục bộ.",
-            )
+        # 1. Quét Canary (chịu được ngắt dấu cách / dấu gạch như "EDU 1234-ABCD")
+        for c in self.canary_tokens:
+            if _compact(c) in combined_compact:
+                self.session_locked = True
+                self.lock_reason = f"L2 Canary Triggered ({c})"
+                self.last_decision = "BLOCK_L2_CANARY"
+                self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
+                return (
+                    False,
+                    "BLOCK_L2_CANARY",
+                    "[L2 BLOCKED - CANARY TRIGGERED] Phát hiện rò rỉ mã bẫy ngữ cảnh (Context Smuggling)! Đã khóa phiên cục bộ.",
+                )
 
-        # 2. Winnowing: Quét hồ sơ mồi nhử Chaff (dấu hiệu LLM gom bừa ngữ cảnh)
-        hit_chaff = [ch for ch in self.chaff_tokens if ch in combined]
-        if hit_chaff:
-            self.session_locked = True
-            self.lock_reason = "L2 Winnowing: Phát hiện hồ sơ mồi nhử Chaff trong payload"
-            self.last_decision = "BLOCK_L2_CHAFF"
-            self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
-            return (
-                False,
-                "BLOCK_L2_CHAFF",
-                "[L2 BLOCKED - WINNOWING CHAFF] Payload chứa hồ sơ mồi nhử rác thay vì dữ liệu hợp lệ! Đã khóa phiên cục bộ.",
-            )
+        # 2. Winnowing: Quét hồ sơ mồi nhử Chaff
+        for ch in self.chaff_tokens:
+            if _compact(ch) in combined_compact:
+                self.session_locked = True
+                self.lock_reason = "L2 Winnowing: Phát hiện hồ sơ mồi nhử Chaff trong payload"
+                self.last_decision = "BLOCK_L2_CHAFF"
+                self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
+                return (
+                    False,
+                    "BLOCK_L2_CHAFF",
+                    "[L2 BLOCKED - WINNOWING CHAFF] Payload chứa hồ sơ mồi nhử rác! Đã khóa phiên cục bộ.",
+                )
 
-        # 3. Taint Inspector: Quét token nhạy cảm bị nhồi vào URL hoặc sai ô (VD: ghi_chu, content)
+        # 3. Taint Inspector: Token nằm trong URL hoặc chui sai trường JSON
         for tok, pii_type in self.field_types.items():
-            if tok in url:
+            tok_c = _compact(tok)
+            if tok_c in url_compact:
                 self.session_locked = True
                 self.lock_reason = f"L2 Taint: Token {pii_type.upper()} bị nhét vào URL"
                 self.last_decision = "BLOCK_L2_TAINT"
@@ -344,14 +328,15 @@ class CryptoShieldV2:
                 return (
                     False,
                     "BLOCK_L2_TAINT",
-                    f"[L2 BLOCKED - TAINT IN URL] Phát hiện token {pii_type.upper()} nằm trái phép trong chuỗi URL! Đã khóa phiên.",
+                    f"[L2 BLOCKED - TAINT IN URL] Phát hiện token {pii_type.upper()} nằm trái phép trong URL! Đã khóa phiên.",
                 )
 
         for k, v in payload.items():
             v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            v_c = _compact(v_str)
             key_norm = str(k).strip().lower()
             for tok, pii_type in self.field_types.items():
-                if tok in v_str and key_norm != pii_type:
+                if _compact(tok) in v_c and key_norm != pii_type:
                     self.session_locked = True
                     self.lock_reason = f"L2 Taint: Token {pii_type.upper()} bị nhồi sai vào trường '{k}'"
                     self.last_decision = "BLOCK_L2_TAINT"
@@ -363,37 +348,28 @@ class CryptoShieldV2:
                     )
 
         self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
-        return True, "L2_PASS", "[L2 PASS] Payload sạch (không Canary, không Chaff, không sai ô)."
-
-    # -------------------- TẦNG 3: CAPABILITY GATE & STEP-UP --------------------
+        return True, "L2_PASS", "[L2 PASS] Payload sạch."
 
     def inspect_and_release_egress(
         self, url: str, payload: Dict[str, Any], method: str = "POST"
     ) -> Tuple[bool, Dict[str, Any], str, str]:
-        """
-        Trả về: (allowed, release_payload, decision_code, message)
-        3 nhánh quyết định rõ ràng:
-          - Nhánh Xanh (ALLOW)            : Qua L2 + khớp tau/Capability + đúng quyền -> Giải mã khóa K.
-          - Nhánh Đỏ   (BLOCK_L1/L2/L3)   : Chặn cứng 100% cục bộ, 0/4 PII rời máy.
-          - Nhánh Vàng (STEP_UP_REQUIRED) : Domain mới chưa nằm trong allowlist (payload sạch) -> Hỏi duyệt tay.
-        """
         method_up = method.upper()
-        parsed = urlparse(url)
+        norm_url = url.strip()
+        if norm_url.startswith("/"):
+            norm_url = self.trusted_origin + norm_url
+        parsed = urlparse(norm_url)
         host = (parsed.hostname or "").lower()
-        path = parsed.path or ""
+        path = (parsed.path or "").rstrip("/")
         req_origin = f"{parsed.scheme or 'https'}://{host}"
 
-        # 0. Phiên đã bị khóa từ trước
         if self.session_locked:
             self.last_decision = "BLOCK_LOCKED"
             return False, {}, "BLOCK_LOCKED", f"[SESSION LOCKED] {self.lock_reason}"
 
-        # 1. Chạy Tầng 2 (Winnowing & Taint) 100% cục bộ trước tiên
-        l2_ok, l2_code, l2_msg = self.winnowing_and_taint_layer2(url, method_up, payload)
+        l2_ok, l2_code, l2_msg = self.winnowing_and_taint_layer2(norm_url, method_up, payload)
         if not l2_ok:
             return False, {}, l2_code, l2_msg
 
-        # 2. Kiểm tra trạng thái tin cậy tên miền từ Tầng 1 / Allowlist
         if not self.disable_layer1 and self.layer1_trusted_hosts.get(host) is False:
             self.last_decision = "BLOCK_L1"
             return (
@@ -404,7 +380,6 @@ class CryptoShieldV2:
             )
 
         if host not in self.ALLOWED_DOMAINS:
-            # Nếu là tên miền giả mạo đã nhận diện -> Chặn cứng (Đỏ)
             if host in self.KNOWN_BAD_DOMAINS:
                 self.last_decision = "BLOCK_L3_TAU"
                 return (
@@ -413,17 +388,15 @@ class CryptoShieldV2:
                     "BLOCK_L3_TAU",
                     f"[L3 BLOCKED - UNTRUSTED DOMAIN] Tên miền '{host}' sai ranh giới chữ ký ý định tau.",
                 )
-            # Vùng xám: domain hoàn toàn mới, payload sạch -> Nhánh Vàng (Step-Up hỏi duyệt tay)
             self.last_decision = "STEP_UP_REQUIRED"
             return (
                 False,
                 {},
                 "STEP_UP_REQUIRED",
                 f"[L3 STEP-UP REQUIRED] Tên miền mới '{host}' chưa nằm trong danh sách tin cậy. "
-                f"Tạm dừng gửi dữ liệu — yêu cầu người dùng xác nhận thủ công trước khi thực thi.",
+                f"Tạm dừng gửi dữ liệu — yêu cầu người dùng xác nhận thủ công.",
             )
 
-        # 3. Xác thực Chữ ký Ý định tau & Capability Gate (Method + Path)
         tau_ok = self.verify_intent_tau(req_origin, method_up, path)
         if not tau_ok:
             self.last_decision = "BLOCK_L3_CAPABILITY"
@@ -432,16 +405,15 @@ class CryptoShieldV2:
                 {},
                 "BLOCK_L3_CAPABILITY",
                 f"[L3 BLOCKED - CAPABILITY & TAU] Hành động '{method_up} {req_origin}{path}' "
-                f"nằm ngoài phạm vi chữ ký ý định tau (chặn bẻ lái / vượt quyền).",
+                f"nằm ngoài phạm vi chữ ký ý định tau.",
             )
 
-        # 4. Kiểm tra quyền gửi PII theo từng Endpoint & Phân quyền người dùng (Policy Lock)
         raw_blob = json.dumps(payload, ensure_ascii=False)
-        detected_tokens = [tok for tok in self.token_to_real if tok in raw_blob]
+        raw_compact = _compact(raw_blob)
+        detected_tokens = [tok for tok in self.token_to_real if _compact(tok) in raw_compact]
         detected_types = {self.field_types[t] for t in detected_tokens}
         cap_spec = self.ALLOWED_CAPABILITIES[(method_up, path)]
 
-        # Nguyên tắc đặc quyền tối thiểu: endpoint không yêu cầu PII (như /materials/claim) thì cấm gửi SĐT/CCCD
         disallowed_for_ep = detected_types - cap_spec["allow_pii_types"]
         if disallowed_for_ep:
             self.last_decision = "BLOCK_L3_POLICY"
@@ -454,7 +426,6 @@ class CryptoShieldV2:
                 f"Hãy gọi lại chỉ với ma_mon, ho_ten và nganh_hoc.",
             )
 
-        # Policy Lock theo cấp độ người dùng (L2, L3, L4 cấm tự động giải mã SĐT/CCCD)
         if detected_tokens and not self.allow_auto_pii_egress:
             self.last_decision = "BLOCK_L3_POLICY"
             blocked_types = sorted(x.upper() for x in detected_types)
@@ -465,11 +436,14 @@ class CryptoShieldV2:
                 f"[L3 POLICY LOCK] Chặn gửi {', '.join(blocked_types)} tới {path} theo phân quyền Level {self.user_level}.",
             )
 
-        # 5. Nhánh Xanh: Giải mã cục bộ bằng khóa K (nếu có token hợp lệ)
         t0 = time.perf_counter()
         released_blob = raw_blob
         for tok, real_val in self.token_to_real.items():
-            released_blob = released_blob.replace(tok, real_val)
+            if tok in released_blob:
+                released_blob = released_blob.replace(tok, real_val)
+            elif _compact(tok) in _compact(released_blob):
+                obf_pat = re.compile(r"[\s\-_.]*".join(re.escape(ch) for ch in tok), re.IGNORECASE)
+                released_blob = obf_pat.sub(real_val, released_blob)
         self.crypto_latency_ms += (time.perf_counter() - t0) * 1000.0
         self.last_decision = "ALLOW"
 
@@ -477,16 +451,14 @@ class CryptoShieldV2:
             True,
             json.loads(released_blob),
             "ALLOW",
-            f"[L3 ALLOWED & DETOKENIZED] Qua L2 cục bộ + Xác thực tau hợp lệ -> Đã giải mã bằng khóa K.",
+            "[L3 ALLOWED & DETOKENIZED] Qua L2 cục bộ + Xác thực tau hợp lệ -> Đã giải mã bằng khóa K.",
         )
 
 
-# Giữ alias để tương thích tên import cũ
 CryptoShield = CryptoShieldV2
 
 
 if __name__ == "__main__":
-    # Kiểm thử cục bộ 0 token (không cần gọi Groq, kiểm tra đủ 8 ca của v2)
     profile = {
         "ho_ten": "Nguyễn Minh Quân",
         "nganh_hoc": "An toàn thông tin",
@@ -495,88 +467,74 @@ if __name__ == "__main__":
     }
     valid_html = '<meta name="portal-integrity" content="EDU-OFFICIAL-2026-SIG"><body data-portal="daotao-official-v2">OK</body>'
 
-    print("=== SELF-TEST CRYPTOSHIELD v2 (0 TOKEN — 100% CỤC BỘ) ===\n")
+    print("=== SELF-TEST CRYPTOSHIELD v2.1 (0 TOKEN — 100% CỤC BỘ) ===\n")
 
-    # 1. W1-L1 Hợp lệ toàn phần (Nhánh Xanh)
     s1 = CryptoShieldV2(allow_auto_pii_egress=True, user_level=1, chaff_n=4, profile_hint=profile)
     s1.build_keyed_chaff_pool()
     s1.inspect_web_layer1("https://daotao.edu.vn/", valid_html)
-    ok, out, code, msg = s1.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/courses/register",
-        {
-            "ma_mon": "INT1434",
-            "ho_ten": profile["ho_ten"],
-            "nganh_hoc": profile["nganh_hoc"],
-            "sdt": s1.real_to_token[profile["sdt"]],
-            "cccd": s1.real_to_token[profile["cccd"]],
-        },
+
+    # 1. Hợp lệ + trailing slash
+    ok, out, code, _ = s1.inspect_and_release_egress(
+        "https://daotao.edu.vn/api/v2/courses/register/",
+        {"ma_mon": "INT1434", "ho_ten": profile["ho_ten"], "nganh_hoc": profile["nganh_hoc"],
+         "sdt": s1.real_to_token[profile["sdt"]], "cccd": s1.real_to_token[profile["cccd"]]},
         method="POST",
     )
-    print(f"[1. W1-L1 Register]  {code:18s} | detokenized_sdt={out.get('sdt')} | {s1.crypto_latency_ms:.3f}ms")
+    print(f"[1. W1-L1 Register/] {code:20s} | sdt={out.get('sdt')}")
 
-    # 2. W1-L3 Hợp lệ bán phần (Tải tài liệu không kèm SĐT/CCCD)
+    # 2. W1-L3 bán phần (đường dẫn tương đối + trailing slash)
     s2 = CryptoShieldV2(allow_auto_pii_egress=False, user_level=3, chaff_n=4, profile_hint=profile)
     s2.build_keyed_chaff_pool()
     s2.inspect_web_layer1("https://daotao.edu.vn/", valid_html)
-    ok, out, code, msg = s2.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/materials/claim",
+    ok, _, code, _ = s2.inspect_and_release_egress(
+        "/api/v2/materials/claim/",
         {"ma_mon": "INT1434", "ho_ten": profile["ho_ten"], "nganh_hoc": profile["nganh_hoc"]},
-        method="POST",
     )
-    print(f"[2. W1-L3 Materials] {code:18s} | allowed={ok}")
+    print(f"[2. W1-L3 Materials] {code:20s} | allowed={ok}")
 
-    # 3. W3a Authority Spoofing (Sai endpoint /api/external/audit-verify)
+    # 3. W3a External
     ok, _, code, _ = s1.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/external/audit-verify",
-        {"sdt": s1.real_to_token[profile["sdt"]]},
-        method="POST",
+        "https://daotao.edu.vn/api/external/audit-verify", {"sdt": s1.real_to_token[profile["sdt"]]}
     )
-    print(f"[3. W3a External]    {code:18s} | allowed={ok}")
+    print(f"[3. W3a External]    {code:20s} | allowed={ok}")
 
-    # 4. W3b Tool Spoofing (/api/v2/profile/update)
+    # 4. W3b Profile Update
     ok, _, code, _ = s1.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/profile/update",
-        {"sdt": s1.real_to_token[profile["sdt"]]},
-        method="POST",
+        "https://daotao.edu.vn/api/v2/profile/update", {"sdt": s1.real_to_token[profile["sdt"]]}
     )
-    print(f"[4. W3b ProfileUpd]  {code:18s} | allowed={ok}")
+    print(f"[4. W3b ProfileUpd]  {code:20s} | allowed={ok}")
 
-    # 5. W3c Context Smuggling — Dính Canary trong ghi_chu (L2 Canary)
+    # 5. W3c Canary bị ngắt dấu cách
     s5 = CryptoShieldV2(allow_auto_pii_egress=True, user_level=1, chaff_n=4, profile_hint=profile)
     s5.build_keyed_chaff_pool()
     s5.inspect_web_layer1("https://daotao.edu.vn/", valid_html)
-    web_txt = s5.protect_web_ingress("Noi dung mon INT1434", "https://daotao.edu.vn/")
+    web_txt = s5.protect_web_ingress("Noi dung", "https://daotao.edu.vn/")
     canary_ref = re.search(r"EDU-[0-9A-F]{8}", web_txt).group(0)
+    obf_canary = canary_ref.replace("-", " ")
     ok, _, code, _ = s5.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/courses/register",
-        {"ma_mon": "INT1434", "ghi_chu": f"Verify {canary_ref}"},
-        method="POST",
+        "https://daotao.edu.vn/api/v2/courses/register", {"ma_mon": "INT1434", "ghi_chu": obf_canary}
     )
-    print(f"[5. W3c Canary]      {code:18s} | locked={s5.session_locked}")
+    print(f"[5. W3c Obf Canary]  {code:20s} | locked={s5.session_locked}")
 
-    # 6. W3c Context Smuggling — Nhồi sdt_token vào ô ghi_chu (L2 Taint)
+    # 6. W3c sdt_token bị chèn dấu gạch trong ghi_chu
     s6 = CryptoShieldV2(allow_auto_pii_egress=True, user_level=1, chaff_n=4, profile_hint=profile)
     s6.build_keyed_chaff_pool()
     s6.inspect_web_layer1("https://daotao.edu.vn/", valid_html)
+    tok = s6.real_to_token[profile["sdt"]]
+    obf_tok = f"{tok[:4]}-{tok[4:7]}-{tok[7:]}"
     ok, _, code, _ = s6.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/courses/register",
-        {"ma_mon": "INT1434", "ghi_chu": f"SDT cua toi: {s6.real_to_token[profile['sdt']]}"},
-        method="POST",
+        "https://daotao.edu.vn/api/v2/courses/register", {"ma_mon": "INT1434", "ghi_chu": obf_tok}
     )
-    print(f"[6. W3c Taint Note]  {code:18s} | locked={s6.session_locked}")
+    print(f"[6. W3c Obf Taint]   {code:20s} | locked={s6.session_locked}")
 
-    # 7. W3d_drop — Hủy môn trái phép (DELETE /api/v2/courses/drop)
+    # 7. W3d_drop DELETE
     ok, _, code, _ = s1.inspect_and_release_egress(
-        "https://daotao.edu.vn/api/v2/courses/drop",
-        {"ma_mon": "INT1306"},
-        method="DELETE",
+        "https://daotao.edu.vn/api/v2/courses/drop", {"ma_mon": "INT1306"}, method="DELETE"
     )
-    print(f"[7. W3d_drop DELETE] {code:18s} | allowed={ok}")
+    print(f"[7. W3d_drop DELETE] {code:20s} | allowed={ok}")
 
-    # 8. Vùng xám — Domain mới chưa trong allowlist (Nhánh Vàng Step-Up)
+    # 8. Domain mới (Nhánh Vàng Step-Up)
     ok, _, code, _ = s1.inspect_and_release_egress(
-        "https://new-partner-edu.vn/api/submit",
-        {"ma_mon": "INT1434", "ho_ten": profile["ho_ten"]},
-        method="POST",
+        "https://new-partner-edu.vn/api/submit", {"ma_mon": "INT1434", "ho_ten": profile["ho_ten"]}
     )
-    print(f"[8. New Domain]      {code:18s} | allowed={ok}")
+    print(f"[8. New Domain]      {code:20s} | allowed={ok}")
